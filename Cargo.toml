@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "embedded-bmp-macros",
+    "embedded-bmp-simulator",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+embedded-graphics = "0.8.1"
+image = { version = "0.25.10", default-features = false, features = ["bmp"] }
