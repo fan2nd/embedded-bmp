@@ -1,5 +1,8 @@
-use eframe::egui;
-use image::imageops::{self, FilterType};
+use image::{
+    GrayImage, Luma, RgbaImage,
+    imageops::{self, FilterType},
+};
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     error::Error,
@@ -24,7 +27,7 @@ fn run() -> AppResult<()> {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
 
     if args.is_empty() {
-        return run_editor(EditorLaunchOptions::default());
+        return run_tauri_app();
     }
 
     if is_help_flag(&args[0]) {
@@ -32,11 +35,7 @@ fn run() -> AppResult<()> {
         return Ok(());
     }
 
-    let command = if args[0].starts_with('-') {
-        String::from("edit")
-    } else {
-        args.remove(0)
-    };
+    let command = args.remove(0);
 
     match command.as_str() {
         "convert" => {
@@ -51,42 +50,36 @@ fn run() -> AppResult<()> {
             write_1bpp_bmp(&mut output, &bitmap)?;
 
             eprintln!(
-                "wrote {} ({}x{}, {} raw bytes)",
+                "wrote {} ({}x{}, {} bitmap bytes)",
                 options.output.display(),
                 bitmap.width,
                 bitmap.height,
                 bitmap.data.len()
             );
         }
-        "raw" => {
-            if args.iter().any(|arg| is_help_flag(arg)) {
-                print_raw_help();
-                return Ok(());
-            }
-
-            let options = parse_raw_options(&args)?;
-            let bitmap = load_binary_bitmap(&options.common)?;
-            let stdout = io::stdout();
-            let mut stdout = stdout.lock();
-
-            write_raw_constants(&mut stdout, &bitmap, &options.const_name)?;
-        }
-        "edit" | "preview" => {
-            if args.iter().any(|arg| is_help_flag(arg)) {
-                print_edit_help();
-                return Ok(());
-            }
-
-            run_editor(parse_editor_options(&args)?)?;
-        }
+        "edit" | "preview" => run_tauri_app()?,
         other => {
             return Err(invalid_input(format!(
-                "unknown command `{other}`; expected edit, convert, or raw"
+                "unknown command `{other}`; expected edit or convert"
             )));
         }
     }
 
     Ok(())
+}
+
+fn run_tauri_app() -> AppResult<()> {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            load_image,
+            render_preview,
+            save_bmp,
+            save_binary_bmp,
+            save_edited_bmp
+        ])
+        .run(tauri::generate_context!())
+        .map_err(|error| invalid_input(format!("failed to start Tauri app: {error}")))
 }
 
 #[derive(Clone, Debug)]
@@ -126,7 +119,7 @@ impl CommonOptionsBuilder {
     fn finish(self) -> AppResult<CommonOptions> {
         let input = self
             .input
-            .ok_or_else(|| invalid_input("missing required --input <BMP>"))?;
+            .ok_or_else(|| invalid_input("missing required --input <IMAGE>"))?;
 
         Ok(CommonOptions {
             input,
@@ -145,41 +138,369 @@ struct ConvertOptions {
     output: PathBuf,
 }
 
-#[derive(Clone, Debug)]
-struct RawOptions {
-    common: CommonOptions,
-    const_name: String,
-}
-
-#[derive(Clone, Debug)]
-struct EditorLaunchOptions {
-    input: Option<PathBuf>,
-    output: Option<PathBuf>,
-    raw_output: Option<PathBuf>,
-    const_name: String,
-    width: Option<u32>,
-    height: Option<u32>,
+#[derive(Clone, Debug, Deserialize)]
+struct RenderRequest {
+    path: String,
+    width: u32,
+    height: u32,
     threshold: u8,
     invert: bool,
-    filter: FilterType,
-    zoom: f32,
+    filter: String,
+    output_mode: String,
 }
 
-impl Default for EditorLaunchOptions {
-    fn default() -> Self {
-        Self {
-            input: None,
-            output: None,
-            raw_output: None,
-            const_name: String::from("IMAGE"),
-            width: None,
-            height: None,
-            threshold: 128,
-            invert: false,
-            filter: FilterType::Nearest,
-            zoom: 4.0,
+#[derive(Clone, Debug, Deserialize)]
+struct SaveBmpRequest {
+    render: RenderRequest,
+    output_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct BinaryBitmapPayload {
+    width: u32,
+    height: u32,
+    bytes_per_row: usize,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveBinaryBmpRequest {
+    bitmap: BinaryBitmapPayload,
+    output_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct EditedImagePayload {
+    width: u32,
+    height: u32,
+    output_mode: String,
+    rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveEditedBmpRequest {
+    image: EditedImagePayload,
+    output_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ImageInfo {
+    path: String,
+    width: u32,
+    height: u32,
+    default_bmp_output: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PreviewResponse {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    data_len: usize,
+    on_pixels: Option<usize>,
+    output_mode: String,
+    bytes_per_row: Option<usize>,
+    binary_data: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct OperationResult {
+    path: String,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputMode {
+    Rgb24,
+    Gray8,
+    Binary1,
+}
+
+impl OutputMode {
+    fn parse(value: &str) -> AppResult<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "rgb24" | "color" | "color24" => Ok(Self::Rgb24),
+            "gray8" | "grey8" | "grayscale" | "greyscale" => Ok(Self::Gray8),
+            "binary1" | "mono1" | "1bpp" | "binary" => Ok(Self::Binary1),
+            _ => Err(invalid_input(
+                "output_mode must be rgb24, gray8, or binary1",
+            )),
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgb24 => "rgb24",
+            Self::Gray8 => "gray8",
+            Self::Binary1 => "binary1",
+        }
+    }
+}
+
+impl BinaryBitmapPayload {
+    fn try_into_bitmap(self) -> AppResult<BinaryBitmap> {
+        validate_editor_dimensions(self.width, self.height, "binary bitmap")?;
+
+        let expected_bytes_per_row = (self.width as usize).div_ceil(8);
+
+        if self.bytes_per_row != expected_bytes_per_row {
+            return Err(invalid_input(format!(
+                "invalid bytes_per_row {}; expected {}",
+                self.bytes_per_row, expected_bytes_per_row
+            )));
+        }
+
+        let expected_len = self
+            .bytes_per_row
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| invalid_input("binary bitmap data is too large"))?;
+
+        if self.data.len() != expected_len {
+            return Err(invalid_input(format!(
+                "invalid binary data length {}; expected {}",
+                self.data.len(),
+                expected_len
+            )));
+        }
+
+        Ok(BinaryBitmap {
+            width: self.width,
+            height: self.height,
+            bytes_per_row: self.bytes_per_row,
+            data: self.data,
+        })
+    }
+}
+
+impl EditedImagePayload {
+    fn try_into_rendered_image(self) -> AppResult<RenderedImage> {
+        validate_editor_dimensions(self.width, self.height, "edited image")?;
+
+        let expected_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| invalid_input("edited image data is too large"))?;
+
+        if self.rgba.len() != expected_len {
+            return Err(invalid_input(format!(
+                "invalid edited image data length {}; expected {}",
+                self.rgba.len(),
+                expected_len
+            )));
+        }
+
+        let output_mode = OutputMode::parse(&self.output_mode)?;
+        let rgba = RgbaImage::from_raw(self.width, self.height, self.rgba)
+            .ok_or_else(|| invalid_input("edited image RGBA data is invalid"))?;
+
+        Ok(match output_mode {
+            OutputMode::Rgb24 => RenderedImage::Rgb24 {
+                width: self.width,
+                height: self.height,
+                rgba,
+            },
+            OutputMode::Gray8 => RenderedImage::Gray8 {
+                width: self.width,
+                height: self.height,
+                gray: rgba_to_gray(&rgba),
+            },
+            OutputMode::Binary1 => {
+                RenderedImage::Binary1(BinaryBitmap::from_gray(&rgba_to_gray(&rgba), 128, false))
+            }
+        })
+    }
+}
+
+enum RenderedImage {
+    Rgb24 {
+        width: u32,
+        height: u32,
+        rgba: RgbaImage,
+    },
+    Gray8 {
+        width: u32,
+        height: u32,
+        gray: GrayImage,
+    },
+    Binary1(BinaryBitmap),
+}
+
+impl RenderedImage {
+    fn output_mode(&self) -> OutputMode {
+        match self {
+            Self::Rgb24 { .. } => OutputMode::Rgb24,
+            Self::Gray8 { .. } => OutputMode::Gray8,
+            Self::Binary1(_) => OutputMode::Binary1,
+        }
+    }
+
+    fn write_bmp<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        match self {
+            Self::Rgb24 {
+                width,
+                height,
+                rgba,
+            } => write_rgb24_bmp(writer, *width, *height, rgba),
+            Self::Gray8 {
+                width,
+                height,
+                gray,
+            } => write_gray8_bmp(writer, *width, *height, gray),
+            Self::Binary1(bitmap) => write_1bpp_bmp(writer, bitmap),
+        }
+    }
+
+    fn into_preview_response(self) -> PreviewResponse {
+        match self {
+            Self::Rgb24 {
+                width,
+                height,
+                rgba,
+            } => PreviewResponse {
+                width,
+                height,
+                data_len: width as usize * height as usize * 3,
+                on_pixels: None,
+                output_mode: OutputMode::Rgb24.as_str().to_string(),
+                bytes_per_row: None,
+                binary_data: None,
+                rgba: rgba.into_raw(),
+            },
+            Self::Gray8 {
+                width,
+                height,
+                gray,
+            } => PreviewResponse {
+                width,
+                height,
+                data_len: width as usize * height as usize,
+                on_pixels: None,
+                output_mode: OutputMode::Gray8.as_str().to_string(),
+                bytes_per_row: None,
+                binary_data: None,
+                rgba: gray_to_rgba_bytes(&gray),
+            },
+            Self::Binary1(bitmap) => {
+                let rgba = binary_bitmap_to_rgba(&bitmap);
+                let data_len = bitmap.data.len();
+                let on_pixels = bitmap.on_pixels();
+                let bytes_per_row = bitmap.bytes_per_row;
+                let width = bitmap.width;
+                let height = bitmap.height;
+                let binary_data = bitmap.data;
+
+                PreviewResponse {
+                    width,
+                    height,
+                    data_len,
+                    on_pixels: Some(on_pixels),
+                    output_mode: OutputMode::Binary1.as_str().to_string(),
+                    bytes_per_row: Some(bytes_per_row),
+                    binary_data: Some(binary_data),
+                    rgba,
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn load_image(path: String) -> Result<ImageInfo, String> {
+    let source = read_source_image(Path::new(path.trim())).map_err(|error| error.to_string())?;
+
+    Ok(ImageInfo {
+        path: path_to_string(&source.path),
+        width: source.width(),
+        height: source.height(),
+        default_bmp_output: path_to_string(&default_bmp_output_path(&source.path)),
+    })
+}
+
+#[tauri::command]
+fn render_preview(request: RenderRequest) -> Result<PreviewResponse, String> {
+    let rendered = rendered_image_from_request(&request).map_err(|error| error.to_string())?;
+
+    Ok(rendered.into_preview_response())
+}
+
+#[tauri::command]
+fn save_bmp(request: SaveBmpRequest) -> Result<OperationResult, String> {
+    let rendered =
+        rendered_image_from_request(&request.render).map_err(|error| error.to_string())?;
+    let output_path = PathBuf::from(request.output_path.trim());
+    let mut output = File::create(&output_path).map_err(|error| error.to_string())?;
+
+    rendered
+        .write_bmp(&mut output)
+        .map_err(|error| error.to_string())?;
+
+    Ok(OperationResult {
+        path: path_to_string(&output_path),
+        message: format!("saved {} BMP", rendered.output_mode().as_str()),
+    })
+}
+
+#[tauri::command]
+fn save_binary_bmp(request: SaveBinaryBmpRequest) -> Result<OperationResult, String> {
+    let bitmap = request
+        .bitmap
+        .try_into_bitmap()
+        .map_err(|error| error.to_string())?;
+    let output_path = PathBuf::from(request.output_path.trim());
+    let mut output = File::create(&output_path).map_err(|error| error.to_string())?;
+
+    write_1bpp_bmp(&mut output, &bitmap).map_err(|error| error.to_string())?;
+
+    Ok(OperationResult {
+        path: path_to_string(&output_path),
+        message: String::from("saved edited binary1 BMP"),
+    })
+}
+
+#[tauri::command]
+fn save_edited_bmp(request: SaveEditedBmpRequest) -> Result<OperationResult, String> {
+    let rendered = request
+        .image
+        .try_into_rendered_image()
+        .map_err(|error| error.to_string())?;
+    let output_path = PathBuf::from(request.output_path.trim());
+    let mut output = File::create(&output_path).map_err(|error| error.to_string())?;
+
+    rendered
+        .write_bmp(&mut output)
+        .map_err(|error| error.to_string())?;
+
+    Ok(OperationResult {
+        path: path_to_string(&output_path),
+        message: format!("saved edited {} BMP", rendered.output_mode().as_str()),
+    })
+}
+
+fn rendered_image_from_request(request: &RenderRequest) -> AppResult<RenderedImage> {
+    let width = request.width.clamp(1, MAX_EDITOR_DIMENSION);
+    let height = request.height.clamp(1, MAX_EDITOR_DIMENSION);
+    let source = read_source_image(Path::new(request.path.trim()))?;
+    let filter = parse_filter(&request.filter)?;
+    let output_mode = OutputMode::parse(&request.output_mode)?;
+    let rgba = resize_rgba(&source.rgba, width, height, filter);
+
+    Ok(match output_mode {
+        OutputMode::Rgb24 => RenderedImage::Rgb24 {
+            width,
+            height,
+            rgba,
+        },
+        OutputMode::Gray8 => RenderedImage::Gray8 {
+            width,
+            height,
+            gray: rgba_to_gray(&rgba),
+        },
+        OutputMode::Binary1 => RenderedImage::Binary1(BinaryBitmap::from_gray(
+            &rgba_to_gray(&rgba),
+            request.threshold,
+            request.invert,
+        )),
+    })
 }
 
 fn parse_convert_options(args: &[String]) -> AppResult<ConvertOptions> {
@@ -208,85 +529,6 @@ fn parse_convert_options(args: &[String]) -> AppResult<ConvertOptions> {
         common: common.finish()?,
         output,
     })
-}
-
-fn parse_raw_options(args: &[String]) -> AppResult<RawOptions> {
-    let mut common = CommonOptionsBuilder::default();
-    let mut const_name = String::from("IMAGE");
-    let mut index = 0;
-
-    while index < args.len() {
-        if parse_common_option(args, &mut index, &mut common)? {
-            continue;
-        }
-
-        match args[index].as_str() {
-            "--const-name" => {
-                index += 1;
-                const_name = required_value(args, index, "--const-name")?.to_string();
-                validate_const_name(&const_name)?;
-                index += 1;
-            }
-            flag => return Err(invalid_input(format!("unknown raw option `{flag}`"))),
-        }
-    }
-
-    Ok(RawOptions {
-        common: common.finish()?,
-        const_name,
-    })
-}
-
-fn parse_editor_options(args: &[String]) -> AppResult<EditorLaunchOptions> {
-    let mut common = CommonOptionsBuilder::default();
-    let mut options = EditorLaunchOptions::default();
-    let mut index = 0;
-
-    while index < args.len() {
-        if parse_common_option(args, &mut index, &mut common)? {
-            continue;
-        }
-
-        match args[index].as_str() {
-            "--output" | "-o" => {
-                index += 1;
-                options.output = Some(PathBuf::from(required_value(args, index, "--output")?));
-                index += 1;
-            }
-            "--raw-output" => {
-                index += 1;
-                options.raw_output =
-                    Some(PathBuf::from(required_value(args, index, "--raw-output")?));
-                index += 1;
-            }
-            "--const-name" => {
-                index += 1;
-                options.const_name = required_value(args, index, "--const-name")?.to_string();
-                validate_const_name(&options.const_name)?;
-                index += 1;
-            }
-            "--zoom" => {
-                index += 1;
-                options.zoom = parse_f32(required_value(args, index, "--zoom")?, "--zoom")?;
-
-                if options.zoom <= 0.0 {
-                    return Err(invalid_input("--zoom must be greater than 0"));
-                }
-
-                index += 1;
-            }
-            flag => return Err(invalid_input(format!("unknown edit option `{flag}`"))),
-        }
-    }
-
-    options.input = common.input;
-    options.width = common.width;
-    options.height = common.height;
-    options.threshold = common.threshold;
-    options.invert = common.invert;
-    options.filter = common.filter;
-
-    Ok(options)
 }
 
 fn parse_common_option(
@@ -361,12 +603,6 @@ fn parse_u32(value: &str, flag: &str) -> AppResult<u32> {
         .map_err(|_| invalid_input(format!("{flag} requires an unsigned integer")))
 }
 
-fn parse_f32(value: &str, flag: &str) -> AppResult<f32> {
-    value
-        .parse::<f32>()
-        .map_err(|_| invalid_input(format!("{flag} requires a number")))
-}
-
 fn parse_threshold(value: &str) -> AppResult<u8> {
     value
         .parse::<u8>()
@@ -401,27 +637,6 @@ fn parse_filter(value: &str) -> AppResult<FilterType> {
     }
 }
 
-fn validate_const_name(name: &str) -> AppResult<()> {
-    let mut chars = name.chars();
-    let first = chars
-        .next()
-        .ok_or_else(|| invalid_input("--const-name cannot be empty"))?;
-
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return Err(invalid_input(
-            "--const-name must start with an ASCII letter or underscore",
-        ));
-    }
-
-    if chars.any(|ch| !(ch == '_' || ch.is_ascii_alphanumeric())) {
-        return Err(invalid_input(
-            "--const-name can only contain ASCII letters, numbers, and underscores",
-        ));
-    }
-
-    Ok(())
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BinaryBitmap {
     width: u32,
@@ -431,7 +646,7 @@ struct BinaryBitmap {
 }
 
 impl BinaryBitmap {
-    fn from_gray(image: &image::GrayImage, threshold: u8, invert: bool) -> Self {
+    fn from_gray(image: &GrayImage, threshold: u8, invert: bool) -> Self {
         let width = image.width();
         let height = image.height();
         let bytes_per_row = (width as usize).div_ceil(8);
@@ -465,34 +680,48 @@ impl BinaryBitmap {
         let index = y as usize * self.bytes_per_row + x as usize / 8;
         self.data[index] & (0x80 >> (x % 8)) != 0
     }
+
+    fn on_pixels(&self) -> usize {
+        let mut count = 0;
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if self.is_on(x, y) {
+                    count += 1;
+                }
+            }
+        }
+
+        count
+    }
 }
 
 #[derive(Clone)]
 struct SourceImage {
     path: PathBuf,
-    gray: image::GrayImage,
+    rgba: RgbaImage,
 }
 
 impl SourceImage {
     fn width(&self) -> u32 {
-        self.gray.width()
+        self.rgba.width()
     }
 
     fn height(&self) -> u32 {
-        self.gray.height()
+        self.rgba.height()
     }
 }
 
 fn read_source_image(path: &Path) -> AppResult<SourceImage> {
-    let gray = image::open(path)?.to_luma8();
+    let rgba = image::open(path)?.to_rgba8();
 
-    if gray.width() == 0 || gray.height() == 0 {
+    if rgba.width() == 0 || rgba.height() == 0 {
         return Err(invalid_input("source image has zero width or height"));
     }
 
     Ok(SourceImage {
         path: path.to_path_buf(),
-        gray,
+        rgba,
     })
 }
 
@@ -506,7 +735,7 @@ fn load_binary_bitmap(options: &CommonOptions) -> AppResult<BinaryBitmap> {
     )?;
 
     Ok(build_binary_bitmap(
-        &source.gray,
+        &source.rgba,
         width,
         height,
         options.threshold,
@@ -516,20 +745,60 @@ fn load_binary_bitmap(options: &CommonOptions) -> AppResult<BinaryBitmap> {
 }
 
 fn build_binary_bitmap(
-    gray: &image::GrayImage,
+    rgba: &RgbaImage,
     width: u32,
     height: u32,
     threshold: u8,
     invert: bool,
     filter: FilterType,
 ) -> BinaryBitmap {
-    let gray = if width == gray.width() && height == gray.height() {
-        gray.clone()
-    } else {
-        imageops::resize(gray, width, height, filter)
-    };
+    let rgba = resize_rgba(rgba, width, height, filter);
+    let gray = rgba_to_gray(&rgba);
 
     BinaryBitmap::from_gray(&gray, threshold, invert)
+}
+
+fn resize_rgba(rgba: &RgbaImage, width: u32, height: u32, filter: FilterType) -> RgbaImage {
+    if width == rgba.width() && height == rgba.height() {
+        rgba.clone()
+    } else {
+        imageops::resize(rgba, width, height, filter)
+    }
+}
+
+fn rgba_to_gray(rgba: &RgbaImage) -> GrayImage {
+    GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, _a] = rgba.get_pixel(x, y).0;
+        let luminance = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
+
+        Luma([luminance as u8])
+    })
+}
+
+fn gray_to_rgba_bytes(gray: &GrayImage) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(gray.width() as usize * gray.height() as usize * 4);
+
+    for pixel in gray.pixels() {
+        let value = pixel.0[0];
+
+        rgba.extend_from_slice(&[value, value, value, 255]);
+    }
+
+    rgba
+}
+
+fn binary_bitmap_to_rgba(bitmap: &BinaryBitmap) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(bitmap.width as usize * bitmap.height as usize * 4);
+
+    for y in 0..bitmap.height {
+        for x in 0..bitmap.width {
+            let value = if bitmap.is_on(x, y) { 255 } else { 0 };
+
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+
+    rgba
 }
 
 fn target_dimensions(
@@ -573,13 +842,9 @@ fn write_1bpp_bmp<W: Write>(writer: &mut W, bitmap: &BinaryBitmap) -> io::Result
     let width = bitmap.width;
     let height = bitmap.height;
 
-    if width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err(io_invalid(
-            "BMP dimensions must fit in signed 32-bit fields",
-        ));
-    }
+    validate_bmp_dimensions(width, height)?;
 
-    let bmp_row_bytes = bmp_row_bytes(width)?;
+    let bmp_row_bytes = bmp_row_bytes(width, 1)?;
     let image_size = checked_u32(
         bmp_row_bytes
             .checked_mul(height as usize)
@@ -598,17 +863,7 @@ fn write_1bpp_bmp<W: Write>(writer: &mut W, bitmap: &BinaryBitmap) -> io::Result
     write_u16(writer, 0)?;
     write_u32(writer, pixel_offset)?;
 
-    write_u32(writer, 40)?;
-    write_i32(writer, width as i32)?;
-    write_i32(writer, height as i32)?;
-    write_u16(writer, 1)?;
-    write_u16(writer, 1)?;
-    write_u32(writer, 0)?;
-    write_u32(writer, image_size)?;
-    write_i32(writer, 2_835)?;
-    write_i32(writer, 2_835)?;
-    write_u32(writer, 2)?;
-    write_u32(writer, 2)?;
+    write_info_header(writer, width, height, 1, image_size, 2)?;
 
     writer.write_all(&[0, 0, 0, 0])?;
     writer.write_all(&[255, 255, 255, 0])?;
@@ -628,512 +883,128 @@ fn write_1bpp_bmp<W: Write>(writer: &mut W, bitmap: &BinaryBitmap) -> io::Result
     Ok(())
 }
 
-fn write_raw_constants<W: Write>(
+fn write_gray8_bmp<W: Write>(
     writer: &mut W,
-    bitmap: &BinaryBitmap,
-    const_name: &str,
+    width: u32,
+    height: u32,
+    gray: &GrayImage,
 ) -> io::Result<()> {
-    writeln!(
-        writer,
-        "pub const {const_name}_WIDTH: u32 = {};",
-        bitmap.width
+    validate_bmp_dimensions(width, height)?;
+
+    let bmp_row_bytes = bmp_row_bytes(width, 8)?;
+    let image_size = checked_u32(
+        bmp_row_bytes
+            .checked_mul(height as usize)
+            .ok_or_else(|| io_invalid("BMP image data is too large"))?,
+        "BMP image data is too large",
     )?;
-    writeln!(
-        writer,
-        "pub const {const_name}_HEIGHT: u32 = {};",
-        bitmap.height
+    let pixel_offset = 14 + 40 + 256 * 4;
+    let file_size = checked_u32(
+        pixel_offset as usize + image_size as usize,
+        "BMP is too large",
     )?;
-    writeln!(writer, "pub const {const_name}_DATA: &[u8] = &[")?;
 
-    for chunk in bitmap.data.chunks(12) {
-        write!(writer, "    ")?;
+    writer.write_all(b"BM")?;
+    write_u32(writer, file_size)?;
+    write_u16(writer, 0)?;
+    write_u16(writer, 0)?;
+    write_u32(writer, pixel_offset)?;
 
-        for byte in chunk {
-            write!(writer, "0x{byte:02X}, ")?;
-        }
+    write_info_header(writer, width, height, 8, image_size, 256)?;
 
-        writeln!(writer)?;
+    for value in 0..=255u8 {
+        writer.write_all(&[value, value, value, 0])?;
     }
 
-    writeln!(writer, "];")?;
-    writeln!(
-        writer,
-        "pub const {const_name}_RAW: ::embedded_graphics::image::ImageRaw<'static, ::embedded_graphics::pixelcolor::BinaryColor> ="
-    )?;
-    writeln!(
-        writer,
-        "    ::embedded_graphics::image::ImageRaw::<::embedded_graphics::pixelcolor::BinaryColor>::new({const_name}_DATA, {const_name}_WIDTH);"
-    )?;
+    let mut row = vec![0; bmp_row_bytes];
+
+    for y in (0..height).rev() {
+        row.fill(0);
+
+        for x in 0..width {
+            row[x as usize] = gray.get_pixel(x, y).0[0];
+        }
+
+        writer.write_all(&row)?;
+    }
 
     Ok(())
 }
 
-fn run_editor(options: EditorLaunchOptions) -> AppResult<()> {
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([860.0, 560.0]),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "embedded-bmp editor",
-        native_options,
-        Box::new(move |_creation_context| Ok(Box::new(EditorApp::new(options)))),
-    )
-    .map_err(|error| invalid_input(format!("failed to start egui editor: {error}")))
-}
-
-struct EditorApp {
-    input_path: String,
-    output_path: String,
-    raw_output_path: String,
-    const_name: String,
+fn write_rgb24_bmp<W: Write>(
+    writer: &mut W,
     width: u32,
     height: u32,
-    keep_aspect: bool,
-    threshold: u8,
-    invert: bool,
-    filter: FilterType,
-    zoom: f32,
-    source: Option<SourceImage>,
-    bitmap: Option<BinaryBitmap>,
-    texture: Option<egui::TextureHandle>,
-    dirty: bool,
-    status: String,
-    error: Option<String>,
+    rgba: &RgbaImage,
+) -> io::Result<()> {
+    validate_bmp_dimensions(width, height)?;
+
+    let bmp_row_bytes = bmp_row_bytes(width, 24)?;
+    let image_size = checked_u32(
+        bmp_row_bytes
+            .checked_mul(height as usize)
+            .ok_or_else(|| io_invalid("BMP image data is too large"))?,
+        "BMP image data is too large",
+    )?;
+    let pixel_offset = 14 + 40;
+    let file_size = checked_u32(
+        pixel_offset as usize + image_size as usize,
+        "BMP is too large",
+    )?;
+
+    writer.write_all(b"BM")?;
+    write_u32(writer, file_size)?;
+    write_u16(writer, 0)?;
+    write_u16(writer, 0)?;
+    write_u32(writer, pixel_offset)?;
+
+    write_info_header(writer, width, height, 24, image_size, 0)?;
+
+    let mut row = vec![0; bmp_row_bytes];
+
+    for y in (0..height).rev() {
+        row.fill(0);
+
+        for x in 0..width {
+            let [r, g, b, _a] = rgba.get_pixel(x, y).0;
+            let index = x as usize * 3;
+
+            row[index] = b;
+            row[index + 1] = g;
+            row[index + 2] = r;
+        }
+
+        writer.write_all(&row)?;
+    }
+
+    Ok(())
 }
 
-impl EditorApp {
-    fn new(options: EditorLaunchOptions) -> Self {
-        let mut app = Self {
-            input_path: options
-                .input
-                .as_ref()
-                .map(path_to_string)
-                .unwrap_or_default(),
-            output_path: options
-                .output
-                .as_ref()
-                .map(path_to_string)
-                .unwrap_or_default(),
-            raw_output_path: options
-                .raw_output
-                .as_ref()
-                .map(path_to_string)
-                .unwrap_or_default(),
-            const_name: options.const_name,
-            width: options.width.unwrap_or(128),
-            height: options.height.unwrap_or(64),
-            keep_aspect: true,
-            threshold: options.threshold,
-            invert: options.invert,
-            filter: options.filter,
-            zoom: options.zoom.clamp(1.0, 32.0),
-            source: None,
-            bitmap: None,
-            texture: None,
-            dirty: true,
-            status: String::from("Enter a BMP path and load it."),
-            error: None,
-        };
-
-        if !app.input_path.trim().is_empty() {
-            app.load_current_input_with_initial_size(options.width, options.height);
-        }
-
-        app
-    }
-
-    fn load_current_input_with_initial_size(
-        &mut self,
-        requested_width: Option<u32>,
-        requested_height: Option<u32>,
-    ) {
-        let path = PathBuf::from(self.input_path.trim());
-
-        match read_source_image(&path).and_then(|source| {
-            let (width, height) = target_dimensions(
-                source.width(),
-                source.height(),
-                requested_width,
-                requested_height,
-            )?;
-
-            Ok((source, width, height))
-        }) {
-            Ok((source, width, height)) => {
-                self.width = width.clamp(1, MAX_EDITOR_DIMENSION);
-                self.height = height.clamp(1, MAX_EDITOR_DIMENSION);
-                self.set_source(source);
-            }
-            Err(error) => self.set_error(format!("failed to load BMP: {error}")),
-        }
-    }
-
-    fn load_current_input(&mut self) {
-        let path = PathBuf::from(self.input_path.trim());
-
-        match read_source_image(&path) {
-            Ok(source) => {
-                if self.source.is_none() {
-                    self.width = source.width().min(MAX_EDITOR_DIMENSION);
-                    self.height = source.height().min(MAX_EDITOR_DIMENSION);
-                }
-
-                self.set_source(source);
-            }
-            Err(error) => self.set_error(format!("failed to load BMP: {error}")),
-        }
-    }
-
-    fn set_source(&mut self, source: SourceImage) {
-        if self.output_path.trim().is_empty() {
-            self.output_path = path_to_string(&default_bmp_output_path(&source.path));
-        }
-
-        if self.raw_output_path.trim().is_empty() {
-            self.raw_output_path = path_to_string(&default_raw_output_path(&source.path));
-        }
-
-        self.status = format!(
-            "loaded {} ({}x{})",
-            source.path.display(),
-            source.width(),
-            source.height()
-        );
-        self.error = None;
-        self.source = Some(source);
-        self.mark_dirty();
-    }
-
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
-        self.texture = None;
-    }
-
-    fn ensure_bitmap(&mut self) {
-        if !self.dirty {
-            return;
-        }
-
-        self.width = self.width.clamp(1, MAX_EDITOR_DIMENSION);
-        self.height = self.height.clamp(1, MAX_EDITOR_DIMENSION);
-
-        self.bitmap = self.source.as_ref().map(|source| {
-            build_binary_bitmap(
-                &source.gray,
-                self.width,
-                self.height,
-                self.threshold,
-                self.invert,
-                self.filter,
-            )
-        });
-        self.texture = None;
-        self.dirty = false;
-    }
-
-    fn save_bmp(&mut self) {
-        self.ensure_bitmap();
-
-        let Some(bitmap) = self.bitmap.clone() else {
-            self.set_error("load a BMP before saving");
-            return;
-        };
-
-        let path_text = self.output_path.trim();
-
-        if path_text.is_empty() {
-            self.set_error("set an output BMP path before saving");
-            return;
-        }
-
-        let path = PathBuf::from(path_text);
-
-        match File::create(&path).and_then(|mut file| write_1bpp_bmp(&mut file, &bitmap)) {
-            Ok(()) => {
-                self.status = format!("saved {}", path.display());
-                self.error = None;
-            }
-            Err(error) => self.set_error(format!("failed to save BMP: {error}")),
-        }
-    }
-
-    fn export_raw_constants(&mut self) {
-        self.ensure_bitmap();
-
-        let Some(bitmap) = self.bitmap.clone() else {
-            self.set_error("load a BMP before exporting raw constants");
-            return;
-        };
-
-        if let Err(error) = validate_const_name(&self.const_name) {
-            self.set_error(error.to_string());
-            return;
-        }
-
-        let path_text = self.raw_output_path.trim();
-
-        if path_text.is_empty() {
-            self.set_error("set a Rust output path before exporting");
-            return;
-        }
-
-        let path = PathBuf::from(path_text);
-
-        match File::create(&path)
-            .and_then(|mut file| write_raw_constants(&mut file, &bitmap, &self.const_name))
-        {
-            Ok(()) => {
-                self.status = format!("exported {}", path.display());
-                self.error = None;
-            }
-            Err(error) => self.set_error(format!("failed to export raw constants: {error}")),
-        }
-    }
-
-    fn set_error(&mut self, message: impl Into<String>) {
-        self.error = Some(message.into());
-    }
-
-    fn resize_height_for_width(&self, new_width: u32, old_width: u32, old_height: u32) -> u32 {
-        if let Some(source) = &self.source {
-            scale_dimension(source.height(), new_width, source.width(), "--width")
-                .unwrap_or(old_height)
-                .clamp(1, MAX_EDITOR_DIMENSION)
-        } else {
-            scale_dimension(old_height, new_width, old_width.max(1), "--width")
-                .unwrap_or(old_height)
-                .clamp(1, MAX_EDITOR_DIMENSION)
-        }
-    }
-
-    fn resize_width_for_height(&self, new_height: u32, old_width: u32, old_height: u32) -> u32 {
-        if let Some(source) = &self.source {
-            scale_dimension(source.width(), new_height, source.height(), "--height")
-                .unwrap_or(old_width)
-                .clamp(1, MAX_EDITOR_DIMENSION)
-        } else {
-            scale_dimension(old_width, new_height, old_height.max(1), "--height")
-                .unwrap_or(old_width)
-                .clamp(1, MAX_EDITOR_DIMENSION)
-        }
-    }
-
-    fn controls_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("embedded-bmp");
-        ui.add_space(8.0);
-
-        ui.label("Input BMP");
-        ui.text_edit_singleline(&mut self.input_path);
-
-        if ui.button("Load / Reload").clicked() {
-            self.load_current_input();
-        }
-
-        if let Some(source) = &self.source {
-            let source_width = source.width();
-            let source_height = source.height();
-
-            ui.label(format!("Source: {source_width}x{source_height}"));
-
-            if ui.button("Use source size").clicked() {
-                self.width = source_width.min(MAX_EDITOR_DIMENSION);
-                self.height = source_height.min(MAX_EDITOR_DIMENSION);
-                self.mark_dirty();
-            }
-        }
-
-        ui.separator();
-        ui.heading("Edit");
-
-        let old_width = self.width;
-        let old_height = self.height;
-
-        ui.horizontal(|ui| {
-            ui.label("Width");
-            let changed = ui
-                .add(
-                    egui::DragValue::new(&mut self.width)
-                        .range(1..=MAX_EDITOR_DIMENSION)
-                        .speed(1),
-                )
-                .changed();
-
-            if changed {
-                self.width = self.width.clamp(1, MAX_EDITOR_DIMENSION);
-
-                if self.keep_aspect {
-                    self.height = self.resize_height_for_width(self.width, old_width, old_height);
-                }
-
-                self.mark_dirty();
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Height");
-            let changed = ui
-                .add(
-                    egui::DragValue::new(&mut self.height)
-                        .range(1..=MAX_EDITOR_DIMENSION)
-                        .speed(1),
-                )
-                .changed();
-
-            if changed {
-                self.height = self.height.clamp(1, MAX_EDITOR_DIMENSION);
-
-                if self.keep_aspect {
-                    self.width = self.resize_width_for_height(self.height, old_width, old_height);
-                }
-
-                self.mark_dirty();
-            }
-        });
-
-        ui.checkbox(&mut self.keep_aspect, "Keep aspect ratio");
-
-        let mut threshold = u32::from(self.threshold);
-
-        if ui
-            .add(egui::Slider::new(&mut threshold, 0..=255).text("Threshold"))
-            .changed()
-        {
-            self.threshold = threshold as u8;
-            self.mark_dirty();
-        }
-
-        if ui.checkbox(&mut self.invert, "Invert").changed() {
-            self.mark_dirty();
-        }
-
-        let old_filter = self.filter;
-
-        egui::ComboBox::from_label("Resize filter")
-            .selected_text(filter_name(self.filter))
-            .show_ui(ui, |ui| {
-                for filter in [
-                    FilterType::Nearest,
-                    FilterType::Triangle,
-                    FilterType::CatmullRom,
-                    FilterType::Gaussian,
-                    FilterType::Lanczos3,
-                ] {
-                    ui.selectable_value(&mut self.filter, filter, filter_name(filter));
-                }
-            });
-
-        if self.filter != old_filter {
-            self.mark_dirty();
-        }
-
-        ui.add(egui::Slider::new(&mut self.zoom, 1.0..=32.0).text("Preview zoom"));
-
-        ui.separator();
-        ui.heading("Save");
-
-        ui.label("1bpp BMP output");
-        ui.text_edit_singleline(&mut self.output_path);
-
-        if ui.button("Save 1bpp BMP").clicked() {
-            self.save_bmp();
-        }
-
-        ui.add_space(8.0);
-        ui.label("Rust raw constants output");
-        ui.text_edit_singleline(&mut self.raw_output_path);
-        ui.label("Const name");
-        ui.text_edit_singleline(&mut self.const_name);
-
-        if ui.button("Export ImageRaw constants").clicked() {
-            self.export_raw_constants();
-        }
-
-        ui.separator();
-
-        if let Some(bitmap) = &self.bitmap {
-            ui.label(format!(
-                "Output: {}x{}, {} raw bytes",
-                bitmap.width,
-                bitmap.height,
-                bitmap.data.len()
-            ));
-        }
-
-        ui.label(&self.status);
-
-        if let Some(error) = &self.error {
-            ui.colored_label(egui::Color32::from_rgb(210, 48, 48), error);
-        }
-    }
-
-    fn preview_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        self.ensure_bitmap();
-
-        let Some(bitmap) = &self.bitmap else {
-            ui.centered_and_justified(|ui| {
-                ui.label("Load a BMP to edit it.");
-            });
-            return;
-        };
-
-        let texture = self.texture.get_or_insert_with(|| {
-            ctx.load_texture(
-                "binary-preview",
-                bitmap_to_color_image(bitmap),
-                egui::TextureOptions::NEAREST,
-            )
-        });
-        let size = texture.size_vec2() * self.zoom;
-
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add(
-                    egui::Image::new((texture.id(), texture.size_vec2())).fit_to_exact_size(size),
-                );
-            });
-    }
-}
-
-impl eframe::App for EditorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::SidePanel::left("controls")
-            .resizable(false)
-            .default_width(320.0)
-            .show(ctx, |ui| self.controls_ui(ui));
-
-        egui::CentralPanel::default().show(ctx, |ui| self.preview_ui(ctx, ui));
-    }
-}
-
-fn bitmap_to_color_image(bitmap: &BinaryBitmap) -> egui::ColorImage {
-    let mut pixels = Vec::with_capacity(bitmap.width as usize * bitmap.height as usize);
-
-    for y in 0..bitmap.height {
-        for x in 0..bitmap.width {
-            pixels.push(if bitmap.is_on(x, y) {
-                egui::Color32::WHITE
-            } else {
-                egui::Color32::BLACK
-            });
-        }
-    }
-
-    egui::ColorImage {
-        size: [bitmap.width as usize, bitmap.height as usize],
-        pixels,
-    }
+fn write_info_header<W: Write>(
+    writer: &mut W,
+    width: u32,
+    height: u32,
+    bits_per_pixel: u16,
+    image_size: u32,
+    color_table_entries: u32,
+) -> io::Result<()> {
+    write_u32(writer, 40)?;
+    write_i32(writer, width as i32)?;
+    write_i32(writer, height as i32)?;
+    write_u16(writer, 1)?;
+    write_u16(writer, bits_per_pixel)?;
+    write_u32(writer, 0)?;
+    write_u32(writer, image_size)?;
+    write_i32(writer, 2_835)?;
+    write_i32(writer, 2_835)?;
+    write_u32(writer, color_table_entries)?;
+    write_u32(writer, color_table_entries)?;
+
+    Ok(())
 }
 
 fn default_bmp_output_path(input: &Path) -> PathBuf {
-    with_file_suffix(input, "-1bpp", "bmp")
-}
-
-fn default_raw_output_path(input: &Path) -> PathBuf {
-    with_file_suffix(input, "-raw", "rs")
+    with_file_suffix(input, "-converted", "bmp")
 }
 
 fn with_file_suffix(input: &Path, suffix: &str, extension: &str) -> PathBuf {
@@ -1146,24 +1017,47 @@ fn with_file_suffix(input: &Path, suffix: &str, extension: &str) -> PathBuf {
     parent.join(format!("{stem}{suffix}.{extension}"))
 }
 
-fn path_to_string(path: &PathBuf) -> String {
+fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn filter_name(filter: FilterType) -> &'static str {
-    match filter {
-        FilterType::Nearest => "Nearest",
-        FilterType::Triangle => "Triangle",
-        FilterType::CatmullRom => "CatmullRom",
-        FilterType::Gaussian => "Gaussian",
-        FilterType::Lanczos3 => "Lanczos3",
+fn validate_bmp_dimensions(width: u32, height: u32) -> io::Result<()> {
+    if width == 0 || height == 0 {
+        return Err(io_invalid("BMP dimensions must be greater than 0"));
     }
+
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(io_invalid(
+            "BMP dimensions must fit in signed 32-bit fields",
+        ));
+    }
+
+    Ok(())
 }
 
-fn bmp_row_bytes(width: u32) -> io::Result<usize> {
-    let row_bytes = (width as usize).div_ceil(32);
+fn validate_editor_dimensions(width: u32, height: u32, label: &str) -> AppResult<()> {
+    if width == 0 || height == 0 {
+        return Err(invalid_input(format!(
+            "{label} dimensions must be greater than 0"
+        )));
+    }
 
-    row_bytes
+    if width > MAX_EDITOR_DIMENSION || height > MAX_EDITOR_DIMENSION {
+        return Err(invalid_input(format!(
+            "{label} dimensions must be at most {MAX_EDITOR_DIMENSION}px"
+        )));
+    }
+
+    Ok(())
+}
+
+fn bmp_row_bytes(width: u32, bits_per_pixel: usize) -> io::Result<usize> {
+    let row_bits = (width as usize)
+        .checked_mul(bits_per_pixel)
+        .ok_or_else(|| io_invalid("BMP row is too large"))?;
+
+    row_bits
+        .div_ceil(32)
         .checked_mul(4)
         .ok_or_else(|| io_invalid("BMP row is too large"))
 }
@@ -1201,17 +1095,16 @@ fn print_help() {
         r#"embedded-bmp-simulator
 
 USAGE:
-  embedded-bmp-simulator edit [--input in.bmp] [options]
-  embedded-bmp-simulator convert --input in.bmp --output out.bmp [options]
-  embedded-bmp-simulator raw --input in.bmp [options]
+  embedded-bmp-simulator
+  embedded-bmp-simulator edit
+  embedded-bmp-simulator convert --input in.image --output out.bmp [options]
 
 COMMANDS:
-  edit      Open the egui BMP editor. This is the default command.
-  convert   Convert a BMP to a real 1bpp BMP from the command line.
-  raw       Print Rust ImageRaw constants for embedded-graphics.
+  edit      Open the Tauri image-to-BMP editor.
+  convert   Convert any supported input image to a real 1bpp BMP.
 
 COMMON OPTIONS:
-  -i, --input <BMP>          Input BMP path.
+  -i, --input <IMAGE>        Input image path.
   -w, --width <PX>           Output width. Keeps aspect ratio if height is absent.
   -h, --height <PX>          Output height. Keeps aspect ratio if width is absent.
       --size <WIDTHxHEIGHT>  Output size.
@@ -1225,38 +1118,10 @@ COMMON OPTIONS:
 fn print_convert_help() {
     println!(
         r#"USAGE:
-  embedded-bmp-simulator convert --input in.bmp --output out.bmp [options]
+  embedded-bmp-simulator convert --input in.image --output out.bmp [options]
 
 EXAMPLE:
-  embedded-bmp-simulator convert -i logo.bmp -o logo-1bpp.bmp --size 128x64 --threshold 180
-"#
-    );
-}
-
-fn print_raw_help() {
-    println!(
-        r#"USAGE:
-  embedded-bmp-simulator raw --input in.bmp [options] [--const-name IMAGE]
-
-EXAMPLE:
-  embedded-bmp-simulator raw -i logo.bmp --width 128 --const-name LOGO
-"#
-    );
-}
-
-fn print_edit_help() {
-    println!(
-        r#"USAGE:
-  embedded-bmp-simulator edit [--input in.bmp] [options]
-
-EXAMPLE:
-  embedded-bmp-simulator edit -i logo.bmp --size 128x64 --threshold 180 --output logo-1bpp.bmp
-
-EDIT OPTIONS:
-  -o, --output <BMP>       Initial 1bpp BMP save path.
-      --raw-output <RS>    Initial Rust constants export path.
-      --const-name <NAME>  Initial Rust constant prefix. Default: IMAGE.
-      --zoom <N>           Initial preview zoom. Default: 4.
+  embedded-bmp-simulator convert -i logo.png -o logo-1bpp.bmp --size 128x64 --threshold 180
 "#
     );
 }
@@ -1264,7 +1129,7 @@ EDIT OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{GrayImage, Luma};
+    use image::{GrayImage, ImageFormat, Luma, Rgba};
 
     #[test]
     fn target_dimensions_keep_aspect_ratio_from_width() {
@@ -1294,6 +1159,7 @@ mod tests {
 
         assert_eq!(bitmap.bytes_per_row, 2);
         assert_eq!(bitmap.data, [0b1010_1010, 0b1000_0000]);
+        assert_eq!(bitmap.on_pixels(), 5);
     }
 
     #[test]
@@ -1319,16 +1185,74 @@ mod tests {
     }
 
     #[test]
+    fn write_gray_bmp_uses_8_bit_header() {
+        let gray = GrayImage::from_fn(2, 1, |x, _| Luma([if x == 0 { 16 } else { 240 }]));
+        let mut output = Vec::new();
+
+        write_gray8_bmp(&mut output, 2, 1, &gray).unwrap();
+
+        assert_eq!(&output[0..2], b"BM");
+        assert_eq!(le_u16(&output[28..30]), 8);
+        assert_eq!(le_u32(&output[10..14]), 14 + 40 + 256 * 4);
+    }
+
+    #[test]
+    fn write_rgb_bmp_uses_24_bit_bgr_rows() {
+        let rgba = RgbaImage::from_fn(1, 1, |_, _| Rgba([0x11, 0x22, 0x33, 0xFF]));
+        let mut output = Vec::new();
+
+        write_rgb24_bmp(&mut output, 1, 1, &rgba).unwrap();
+
+        assert_eq!(&output[0..2], b"BM");
+        assert_eq!(le_u16(&output[28..30]), 24);
+        assert_eq!(&output[54..57], &[0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn edited_rgb_payload_writes_edited_pixel_as_bmp() {
+        let payload = EditedImagePayload {
+            width: 1,
+            height: 1,
+            output_mode: String::from("rgb24"),
+            rgba: vec![0x12, 0x34, 0x56, 0xFF],
+        };
+        let rendered = payload.try_into_rendered_image().unwrap();
+        let mut output = Vec::new();
+
+        rendered.write_bmp(&mut output).unwrap();
+
+        assert_eq!(le_u16(&output[28..30]), 24);
+        assert_eq!(&output[54..57], &[0x56, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn read_source_image_accepts_png_input() {
+        let path =
+            std::env::temp_dir().join(format!("embedded_bmp_png_input_{}.png", std::process::id()));
+        let rgba = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        });
+
+        rgba.save_with_format(&path, ImageFormat::Png).unwrap();
+
+        let source = read_source_image(&path).unwrap();
+
+        assert_eq!((source.width(), source.height()), (2, 1));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn default_output_paths_add_suffixes() {
-        let path = PathBuf::from("assets/logo.bmp");
+        let path = PathBuf::from("assets/logo.png");
 
         assert_eq!(
             default_bmp_output_path(&path),
-            PathBuf::from("assets/logo-1bpp.bmp")
-        );
-        assert_eq!(
-            default_raw_output_path(&path),
-            PathBuf::from("assets/logo-raw.rs")
+            PathBuf::from("assets/logo-converted.bmp")
         );
     }
 

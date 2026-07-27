@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>embedded-bmp &#x4E0A;&#x4F4D;&#x673A;</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <aside class="tool-panel">
+        <header class="app-header">
+          <h1>embedded-bmp</h1>
+          <span id="sourceMeta" class="muted">&#x672A;&#x52A0;&#x8F7D;&#x56FE;&#x50CF;</span>
+        </header>
+
+        <section class="control-section">
+          <label for="inputPath">&#x8F93;&#x5165;&#x56FE;&#x50CF;</label>
+          <div class="path-row">
+            <input id="inputPath" type="text" spellcheck="false" />
+            <button id="openBtn" type="button">&#x6253;&#x5F00;</button>
+          </div>
+          <span class="hint">&#x4E5F;&#x53EF;&#x4EE5;&#x628A;&#x56FE;&#x7247;&#x76F4;&#x63A5;&#x62D6;&#x5230;&#x7A97;&#x53E3;&#x4E2D;</span>
+          <button id="reloadBtn" class="secondary full" type="button">
+            &#x91CD;&#x65B0;&#x52A0;&#x8F7D;
+          </button>
+        </section>
+
+        <section class="control-section">
+          <label for="outputModeInput">&#x8F93;&#x51FA; BMP &#x7C7B;&#x578B;</label>
+          <select id="outputModeInput">
+            <option value="rgb24">24-bit &#x5F69;&#x8272; BMP</option>
+            <option value="gray8">8-bit &#x7070;&#x5EA6; BMP</option>
+            <option value="binary1">1-bit &#x9ED1;&#x767D; BMP</option>
+          </select>
+        </section>
+
+        <section class="control-section">
+          <div class="field-grid">
+            <label for="widthInput">&#x5BBD;&#x5EA6;</label>
+            <input id="widthInput" type="number" min="1" max="8192" value="128" />
+
+            <label for="heightInput">&#x9AD8;&#x5EA6;</label>
+            <input id="heightInput" type="number" min="1" max="8192" value="64" />
+          </div>
+
+          <label class="check-row">
+            <input id="keepAspectInput" type="checkbox" checked />
+            <span>&#x4FDD;&#x6301;&#x6BD4;&#x4F8B;</span>
+          </label>
+
+          <button id="sourceSizeBtn" class="secondary full" type="button">
+            &#x4F7F;&#x7528;&#x539F;&#x56FE;&#x5C3A;&#x5BF8;
+          </button>
+        </section>
+
+        <section id="binaryControls" class="control-section">
+          <label for="thresholdInput">&#x9608;&#x503C; <span id="thresholdValue">128</span></label>
+          <input id="thresholdInput" type="range" min="0" max="255" value="128" />
+
+          <label class="check-row">
+            <input id="invertInput" type="checkbox" />
+            <span>&#x53CD;&#x8272;</span>
+          </label>
+        </section>
+
+        <section id="brushControls" class="control-section">
+          <label>&#x753B;&#x7B14;&#x5DE5;&#x5177;</label>
+          <div class="tool-row">
+            <label class="swatch-option tool-option">
+              <input name="brushTool" type="radio" value="paint" checked />
+              <span>&#x753B;&#x7B14;</span>
+            </label>
+            <label class="swatch-option tool-option">
+              <input name="brushTool" type="radio" value="erase" />
+              <span>&#x6A61;&#x76AE;</span>
+            </label>
+            <label class="swatch-option tool-option">
+              <input name="brushTool" type="radio" value="toggle" />
+              <span>&#x7FFB;&#x8F6C;</span>
+            </label>
+          </div>
+
+          <div id="rgbColorControl" class="mode-color-control">
+            <label for="brushColorInput">&#x753B;&#x7B14;&#x989C;&#x8272;</label>
+            <input id="brushColorInput" type="color" value="#ffffff" />
+          </div>
+
+          <div id="grayColorControl" class="mode-color-control hidden">
+            <label for="brushGrayInput">&#x7070;&#x5EA6; <span id="brushGrayValue">255</span></label>
+            <div class="gray-control">
+              <input id="brushGrayInput" type="range" min="0" max="255" value="255" />
+              <span id="brushGraySwatch" class="color-swatch"></span>
+            </div>
+          </div>
+
+          <div id="binaryColorControl" class="mode-color-control hidden">
+            <label>&#x753B;&#x7B14;&#x989C;&#x8272;</label>
+            <div class="swatch-row">
+              <label class="swatch-option">
+                <input name="brushBinaryColor" type="radio" value="white" checked />
+                <span class="color-swatch swatch-white"></span>
+                <span>&#x767D;&#x8272;</span>
+              </label>
+              <label class="swatch-option">
+                <input name="brushBinaryColor" type="radio" value="black" />
+                <span class="color-swatch swatch-black"></span>
+                <span>&#x9ED1;&#x8272;</span>
+              </label>
+            </div>
+          </div>
+
+          <label for="brushSizeInput">&#x753B;&#x7B14;&#x5927;&#x5C0F; <span id="brushSizeValue">1</span> px</label>
+          <input id="brushSizeInput" type="range" min="1" max="16" value="1" />
+
+          <button id="clearEditsBtn" class="secondary full" type="button">
+            &#x6E05;&#x9664;&#x753B;&#x7B14;&#x4FEE;&#x6539;
+          </button>
+        </section>
+
+        <section class="control-section">
+          <label for="filterInput">&#x7F29;&#x653E;&#x6EE4;&#x955C;</label>
+          <select id="filterInput">
+            <option value="nearest">Nearest</option>
+            <option value="triangle">Triangle</option>
+            <option value="catmullrom">CatmullRom</option>
+            <option value="gaussian">Gaussian</option>
+            <option value="lanczos3">Lanczos3</option>
+          </select>
+        </section>
+
+        <section class="control-section">
+          <label for="bmpOutputPath">BMP &#x8F93;&#x51FA;</label>
+          <div class="path-row">
+            <input id="bmpOutputPath" type="text" spellcheck="false" />
+            <button id="chooseBmpOutputBtn" class="secondary" type="button">&#x4F4D;&#x7F6E;</button>
+          </div>
+          <button id="saveBmpBtn" class="primary full" type="button">&#x4FDD;&#x5B58; BMP</button>
+        </section>
+
+      </aside>
+
+      <section class="preview-panel">
+        <div class="preview-toolbar">
+          <span id="outputMeta">&#x8F93;&#x51FA;&#xFF1A;--</span>
+          <span id="statusText" class="status">&#x8BF7;&#x9009;&#x62E9;&#x56FE;&#x50CF;&#x6587;&#x4EF6;</span>
+        </div>
+        <div id="canvasWrap" class="canvas-wrap">
+          <canvas id="previewCanvas"></canvas>
+        </div>
+      </section>
+    </main>
+
+    <script src="./main.js"></script>
+  </body>
+</html>
